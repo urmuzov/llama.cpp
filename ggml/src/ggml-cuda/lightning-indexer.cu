@@ -16,7 +16,8 @@
 #endif
 
 
-template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
+// TOKENS: tokens scored per block, they share the key tile in shared memory
+template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K, int TOKENS = 1>
 static __global__ void lightning_indexer_kernel_mma(
         const float * Q, const char * K, const float * W, const half * M, float * dst,
         int64_t n_stream, int64_t n_batch, int64_t n_kv,
@@ -47,7 +48,6 @@ static __global__ void lightning_indexer_kernel_mma(
     using tile_qk = ggml_cuda_mma::tile<MMA_DIM, MMA_DIM, float>;
 #endif
 
-    const int i_batch  = blockIdx.y;
     const int i_stream = blockIdx.z;
     const int i_warp   = threadIdx.y;
     const int i_lane   = threadIdx.x;
@@ -55,21 +55,11 @@ static __global__ void lightning_indexer_kernel_mma(
 
     const int start_kv = blockIdx.x * K_VECS_PER_BLOCK;
 
-    const char  * q_base = (const char  *)                 Q + i_batch*nbq2 + i_stream*nbq3;
-    const float * w_base = (const float *) ((const char *) W + i_batch*nbw1 + i_stream*nbw3);
-
     __shared__ float w_shared[N_HEAD];
     __shared__ half  q_shared[2][HEAD_CHUNK][N_EMBD_PADDED];
     __shared__ half  k_shared[K_VECS_PER_BLOCK][N_EMBD_PADDED];
     __shared__ float qk_chunk[HEAD_CHUNK][K_VECS_PADDED];
     __shared__ float score_shared[K_VECS_PER_BLOCK];
-
-    for (int i = tid; i < N_HEAD; i += THREADS_PER_BLOCK) {
-        w_shared[i] = w_base[i];
-    }
-    for (int i = tid; i < K_VECS_PER_BLOCK; i += THREADS_PER_BLOCK) {
-        score_shared[i] = 0.0f;
-    }
 
     constexpr int N_K_VEC = K_VECS_PER_BLOCK * (N_EMBD / 4);
     if constexpr (TYPE_K == GGML_TYPE_F16) {
@@ -101,6 +91,25 @@ static __global__ void lightning_indexer_kernel_mma(
 
     constexpr int N_Q_CHUNK_VEC = HEAD_CHUNK * (N_EMBD / 4);
     constexpr int N_Q_NEXT = (N_Q_CHUNK_VEC + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK;
+
+    for (int t = 0; t < TOKENS; ++t) {
+    const int i_batch = blockIdx.y*TOKENS + t;
+    if (i_batch >= n_batch) {
+        break;
+    }
+
+    const char  * q_base = (const char  *)                 Q + i_batch*nbq2 + i_stream*nbq3;
+    const float * w_base = (const float *) ((const char *) W + i_batch*nbw1 + i_stream*nbw3);
+
+    // the previous token is done with the shared buffers
+    __syncthreads();
+
+    for (int i = tid; i < N_HEAD; i += THREADS_PER_BLOCK) {
+        w_shared[i] = w_base[i];
+    }
+    for (int i = tid; i < K_VECS_PER_BLOCK; i += THREADS_PER_BLOCK) {
+        score_shared[i] = 0.0f;
+    }
 
     for (int i = tid; i < N_Q_CHUNK_VEC; i += THREADS_PER_BLOCK) {
         const int i_head  = i / (N_EMBD / 4);
@@ -180,6 +189,7 @@ static __global__ void lightning_indexer_kernel_mma(
             dst_base[i_kv] = score_shared[i_kv_local] + __half2float(m_base[i_kv]);
         }
     }
+    } // tokens
 }
 
 // TODO there is one ugly assumption used in this kernel - that WARP_SIZE is equal to 32
@@ -550,7 +560,87 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int device = ggml_cuda_get_device();
     const int cc     = ggml_cuda_info().devices[device].cc;
 
-    if (n_embd == 128 && n_head == 64) {
+    // keys per block of the mma kernel: more keys amortize the per-block load of the 64 query heads
+    static const int li_kv = [] {
+        const char * env = getenv("LLAMA_LI_KV");
+        return env ? atoi(env) : 112;
+    }();
+
+    static int li_logged = 0;
+    if (li_logged < 3 && getenv("LLAMA_LI_DEBUG")) {
+        li_logged++;
+        GGML_LOG_WARN("lightning_indexer: n_embd %d n_head %d n_batch %d n_kv %d n_stream %d k %s li_kv %d\n", n_embd, n_head, n_batch, n_kv, n_stream, ggml_type_name(k->type), li_kv);
+    }
+    static const int li_tok = [] {
+        const char * env = getenv("LLAMA_LI_TOK");
+        return env ? atoi(env) : 8;
+    }();
+    if (n_embd == 128 && n_head == 32 && li_kv == 112 && (li_tok == 2 || li_tok == 4 || li_tok == 8) && n_batch >= 64 &&
+            (turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type == GGML_TYPE_F16) {
+        constexpr int K_VECS_PER_BLOCK = 112;
+        constexpr int WARPS_PER_BLOCK  = 7;
+        dim3 block(ggml_cuda_info().devices[device].warp_size, WARPS_PER_BLOCK);
+        int num_kv_blocks = (n_kv + (K_VECS_PER_BLOCK) - 1) / (K_VECS_PER_BLOCK);
+        dim3 grid(num_kv_blocks, (n_batch + li_tok - 1)/li_tok, n_stream);
+        const auto args = [&](auto kern) {
+            kern<<<grid, block, 0, ctx.stream()>>>(q_d, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv,
+                nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
+        };
+        if (li_tok == 2) {
+            args(lightning_indexer_kernel_mma<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, 128, 32, GGML_TYPE_F16, 2>);
+        } else if (li_tok == 8) {
+            args(lightning_indexer_kernel_mma<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, 128, 32, GGML_TYPE_F16, 8>);
+        } else {
+            args(lightning_indexer_kernel_mma<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, 128, 32, GGML_TYPE_F16, 4>);
+        }
+        return;
+    }
+    if (n_embd == 128 && n_head == 32 && li_kv == 64 && n_batch >= 64 &&
+            (turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type == GGML_TYPE_F16) {
+        constexpr int K_VECS_PER_BLOCK = 64;
+        constexpr int WARPS_PER_BLOCK  = 4;
+        dim3 block(ggml_cuda_info().devices[device].warp_size, WARPS_PER_BLOCK);
+        int num_kv_blocks = (n_kv + (K_VECS_PER_BLOCK) - 1) / (K_VECS_PER_BLOCK);
+        dim3 grid(num_kv_blocks, n_batch, n_stream);
+        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_mma, 128, 32, k, GGML_TYPE_F16)
+        GGML_ABORT("fatal error");
+    } else if (n_embd == 128 && n_head == 32 && li_kv == 96 && n_batch >= 64 &&
+            (turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type == GGML_TYPE_F16) {
+        constexpr int K_VECS_PER_BLOCK = 96;
+        constexpr int WARPS_PER_BLOCK  = 6;
+        dim3 block(ggml_cuda_info().devices[device].warp_size, WARPS_PER_BLOCK);
+        int num_kv_blocks = (n_kv + (K_VECS_PER_BLOCK) - 1) / (K_VECS_PER_BLOCK);
+        dim3 grid(num_kv_blocks, n_batch, n_stream);
+        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_mma, 128, 32, k, GGML_TYPE_F16)
+        GGML_ABORT("fatal error");
+    } else if (n_embd == 128 && n_head == 32 && li_kv == 112 && n_batch >= 64 &&
+            (turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type == GGML_TYPE_F16) {
+        constexpr int K_VECS_PER_BLOCK = 112;
+        constexpr int WARPS_PER_BLOCK  = 7;
+        dim3 block(ggml_cuda_info().devices[device].warp_size, WARPS_PER_BLOCK);
+        int num_kv_blocks = (n_kv + (K_VECS_PER_BLOCK) - 1) / (K_VECS_PER_BLOCK);
+        dim3 grid(num_kv_blocks, n_batch, n_stream);
+        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_mma, 128, 32, k, GGML_TYPE_F16)
+        GGML_ABORT("fatal error");
+    } else if (n_embd == 128 && n_head == 64 && li_kv == 64 && n_batch >= 64 &&
+            (turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type == GGML_TYPE_F16) {
+        constexpr int K_VECS_PER_BLOCK = 64;
+        constexpr int WARPS_PER_BLOCK  = 4;
+        dim3 block(ggml_cuda_info().devices[device].warp_size, WARPS_PER_BLOCK);
+        int num_kv_blocks = (n_kv + (K_VECS_PER_BLOCK) - 1) / (K_VECS_PER_BLOCK);
+        dim3 grid(num_kv_blocks, n_batch, n_stream);
+        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_mma, 128, 64, k, GGML_TYPE_F16)
+        GGML_ABORT("fatal error");
+    } else if (n_embd == 128 && n_head == 64 && li_kv == 96 && n_batch >= 64 &&
+            (turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type == GGML_TYPE_F16) {
+        constexpr int K_VECS_PER_BLOCK = 96;
+        constexpr int WARPS_PER_BLOCK  = 6;
+        dim3 block(ggml_cuda_info().devices[device].warp_size, WARPS_PER_BLOCK);
+        int num_kv_blocks = (n_kv + (K_VECS_PER_BLOCK) - 1) / (K_VECS_PER_BLOCK);
+        dim3 grid(num_kv_blocks, n_batch, n_stream);
+        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_mma, 128, 64, k, GGML_TYPE_F16)
+        GGML_ABORT("fatal error");
+    } else if (n_embd == 128 && n_head == 64) {
         if ((turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) {
             constexpr int K_VECS_PER_BLOCK = 32;
             constexpr int WARPS_PER_BLOCK  = 4;
