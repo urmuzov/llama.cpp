@@ -469,6 +469,24 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
     const float   beta_slow_l   = comp_rope ? beta_slow : 0.0f;
     const int32_t n_ctx_orig_l  = comp_rope ? n_ctx_orig : 0;
 
+    // de-rope the attention output of n tokens at positions pos and project it: [n_embd_head*n_head, n] -> [n_embd, n]
+    auto attn_tail = [&](ggml_tensor * o, ggml_tensor * pos, int64_t n) -> ggml_tensor * {
+        o = ggml_reshape_3d(ctx0, o, n_embd_head, n_head, n);
+        o = ggml_rope_ext_back(ctx0, o, pos, nullptr, n_embd_head_rope, rope_type, n_ctx_orig_l,
+                freq_base_l, freq_scale_l, ext_factor_l, attn_factor_l, beta_fast_l, beta_slow_l);
+        o = ggml_rope_set_offset(o, n_embd_head_nope);
+        cb(o, "attn_derope", il);
+
+        o = ggml_permute(ctx0, ggml_reshape_3d(ctx0, o, n_head/n_groups*n_embd_head, n_groups, n), 0, 2, 1, 3);
+        ggml_tensor * oa = build_lora_mm(layer.wo_a, o);
+        cb(oa, "attn_wo_a", il);
+        oa = ggml_cont_2d(ctx0, ggml_permute(ctx0, oa, 0, 2, 1, 3), o_lora_rank*n_groups, n);
+
+        o = build_lora_mm(layer.wo_b, oa);
+        cb(o, "attn_out", il);
+        return o;
+    };
+
     const auto rope = [&](ggml_tensor * t, ggml_tensor * pos, int64_t n_nope) {
         t = ggml_rope_ext(ctx0, t, pos, nullptr, n_embd_head_rope, rope_type, n_ctx_orig_l,
                 freq_base_l, freq_scale_l, ext_factor_l, attn_factor_l, beta_fast_l, beta_slow_l);
@@ -793,6 +811,10 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
 
             // the masks are [n_raw + n_comp, tokens]: split the queries into equal chunks of at most ~2^28 mask cells
             static const bool attn_chunk_env = dsv41_env_on("LLAMA_DSV41_ATTN_CHUNK");
+            // LLAMA_DSV41_CHUNK_TAIL: the attention tail (Hadamard, de-rope, wo_a, wo_b) per chunk, so the
+            // [n_embd_head, n_head, tokens] F32 outputs are never whole (1 GB each at 8192 tokens)
+            static const bool chunk_tail_env = dsv41_env_on("LLAMA_DSV41_CHUNK_TAIL");
+            const bool chunk_tail = chunk_tail_env;
             const int64_t a_max   = std::max<int64_t>(256, (INT64_C(1) << 28)/(raw_mask->ne[0] + n_comp));
             const int64_t n_a     = (nt + a_max - 1)/a_max;
             const int64_t a_chunk = (nt + n_a - 1)/n_a;
@@ -824,6 +846,13 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                     cb(kq_mask, "comp_kq_mask", il);
 
                     ggml_tensor * out_c = build_attn_mha(q_c, k_all, k_all, kq_mask, nullptr, nullptr, nullptr, layer.attn_sinks, nullptr, n_kv_max, kq_scale, il);
+                    if (chunk_tail) {
+                        // de-rope and project this chunk now: only [n_embd, nc] outputs are kept and concatenated
+                        if (k_rot) {
+                            out_c = llama_mul_mat_hadamard(ctx0, out_c, k_rot);
+                        }
+                        out_c = attn_tail(out_c, ggml_view_1d(ctx0, inp_pos, nc, t0*ggml_element_size(inp_pos)), nc);
+                    }
                     // finish this chunk before the next one: then only one chunk of masks is allocated at a time
                     ggml_build_forward_expand(gf, out_c);
                     parts.push_back(out_c);
@@ -836,6 +865,10 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                     parts.swap(w);
                 }
                 out = parts[0];
+                if (chunk_tail) {
+                    cb(out, "attn_out", il);
+                    return out;
+                }
             } else {
                 ggml_tensor * sel_mask = build_top_k_mask(ci.kq_mask, top_k, "comp_top_k_mask", il);
                 ggml_tensor * kq_mask  = ggml_concat(ctx0, raw_mask, sel_mask, 0);
@@ -850,21 +883,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         cb(out, "attn_comp", il);
     }
 
-    out = ggml_reshape_3d(ctx0, out, n_embd_head, n_head, nt);
-    out = ggml_rope_ext_back(ctx0, out, inp_pos, nullptr, n_embd_head_rope, rope_type, n_ctx_orig_l,
-            freq_base_l, freq_scale_l, ext_factor_l, attn_factor_l, beta_fast_l, beta_slow_l);
-    out = ggml_rope_set_offset(out, n_embd_head_nope);
-    cb(out, "attn_derope", il);
-
-    out = ggml_permute(ctx0, ggml_reshape_3d(ctx0, out, n_head/n_groups*n_embd_head, n_groups, nt), 0, 2, 1, 3);
-    ggml_tensor * oa = build_lora_mm(layer.wo_a, out);
-    cb(oa, "attn_wo_a", il);
-    oa = ggml_cont_2d(ctx0, ggml_permute(ctx0, oa, 0, 2, 1, 3), o_lora_rank*n_groups, nt);
-
-    out = build_lora_mm(layer.wo_b, oa);
-    cb(out, "attn_out", il);
-
-    return out;
+    return attn_tail(out, inp_pos, nt);
 }
 
 llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
