@@ -762,6 +762,9 @@ void llama_context::sched_new(const sched_params & params) {
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
+    if (moe_cache) {
+        moe_cache->bind_staging(sched.get(), backend_ptrs);
+    }
 
     sched_params_cur = params;
 }

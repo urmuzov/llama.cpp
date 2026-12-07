@@ -63,6 +63,9 @@ public:
     // weight or input scales of w on the cache device: in cache-slot order, or a copy of the per-tensor scale
     ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const;
 
+    // LLAMA_MOE_CACHE_STAGE: lend part of the cache to the weight staging of the scheduler (see ggml_backend_sched_set_stage_memory)
+    void bind_staging(ggml_backend_sched_t sched, const std::vector<ggml_backend_t> & backends);
+
     // ggml_backend_sched copy callback, returns false if src is not a slot map
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph);
 

@@ -200,6 +200,24 @@ struct moe_cache_lru {
         int32_t slot;
     };
 
+    // drop the expert in slot s (if any) and make s the next victim
+    void evict_slot(int32_t s) {
+        if (key_of[s] >= 0) {
+            slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
+            key_of[s] = -1;
+            n_filled--;
+        }
+        // unlink, then insert at the head of list 0
+        const int from = list_of[s];
+        if (prev[s] >= 0) { next[prev[s]] = next[s]; } else { head[from] = next[s]; }
+        if (next[s] >= 0) { prev[next[s]] = prev[s]; } else { tail[from] = prev[s]; }
+        prev[s] = -1;
+        next[s] = head[0];
+        if (head[0] >= 0) { prev[head[0]] = s; } else { tail[0] = s; }
+        head[0] = s;
+        list_of[s] = 0;
+    }
+
     // give a slot to each expert selected by ids (n_tokens tokens) in layer il
     // n_cpu(n) of the n misses are left to the CPU and read a zero slot on the device, they are not cached
     // a zero slot is used at most once per token, a miss that does not get one is cached instead
@@ -787,6 +805,69 @@ struct llama_moe_cache::impl {
     std::vector<int32_t> ids;
     std::vector<moe_cache_lru::fill> fills;
     std::vector<moe_cache_lru::fill> cpu;
+
+    // LLAMA_MOE_CACHE_STAGE=<backend index>: the last stage_n slots of the banks of that GPU double as the weight
+    // staging slots of the scheduler (one bank per staging slot); a graph that stages weights evicts them first
+    int32_t stage_ig = -1;
+    int32_t stage_first = 0;
+    int32_t stage_n = 0;
+
+    static void stage_evict_cb(void * ud) {
+        impl * self = (impl *) ud;
+        group & g = self->groups[self->stage_ig];
+        for (int32_t s = self->stage_first; s < self->stage_first + self->stage_n; ++s) {
+            g.lru.evict_slot(s);
+        }
+        self->stage_evictions++;
+    }
+    size_t stage_evictions = 0;
+
+    void bind_staging(ggml_backend_sched_t sched, const std::vector<ggml_backend_t> & backends) {
+        const char * v = getenv("LLAMA_MOE_CACHE_STAGE");
+        if (v == nullptr || *v == '\0') {
+            return;
+        }
+        const int bi = atoi(v);
+        if (bi < 0 || bi >= (int) backends.size()) {
+            return;
+        }
+        const char * env_slots = getenv("GGML_SCHED_STAGE_SLOTS");
+        const int n_stage = std::max(1, env_slots ? atoi(env_slots) : 2);
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            group & g = groups[ig];
+            device & d = devices[g.id];
+            if (d.backend != backends[bi] || (int) g.banks.size() < n_stage || !d.buf) {
+                continue;
+            }
+            // a staging slot holds one host expert tensor of a layer, with the device's allocation padding
+            size_t need = 0;
+            for (int32_t il : g.layers) {
+                for (const ggml_tensor * w : layers[il].experts) {
+                    need = std::max(need, ggml_backend_buft_get_alloc_size(d.buft, w));
+                }
+            }
+            const size_t nb2 = g.banks[0]->nb[2];
+            for (const ggml_tensor * b : g.banks) {
+                GGML_ASSERT(b->nb[2] == nb2);
+            }
+            const int32_t r = (int32_t) ((need + nb2 - 1)/nb2) + 1;
+            if (g.n_slots < r + 4*n_expert_used) {
+                LLAMA_LOG_WARN("%s: MoE cache too small to hold the weight staging slots (%d slots, need %d)\n", __func__, g.n_slots, r);
+                return;
+            }
+            stage_ig    = (int32_t) ig;
+            stage_n     = r;
+            stage_first = g.n_slots - r;
+            std::vector<void *> bases;
+            for (int k = 0; k < n_stage; ++k) {
+                bases.push_back((char *) g.banks[k]->data + (size_t) stage_first*nb2);
+            }
+            ggml_backend_sched_set_stage_memory(sched, d.backend, d.buf.get(), bases.data(), (size_t) r*nb2, n_stage, stage_evict_cb, this);
+            LLAMA_LOG_INFO("%s: weight staging of %s in the MoE cache: %d slots of %d experts (%.2f MiB each), cache slots %d..%d\n", __func__,
+                ggml_backend_name(d.backend), n_stage, r, r*nb2/1024.0/1024.0, stage_first, g.n_slots - 1);
+            return;
+        }
+    }
 
     float    cpu_share = 0.0f;
     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
@@ -1468,6 +1549,9 @@ struct llama_moe_cache::impl {
                 name, st.hits, st.misses, st.cpu, 100.0*st.hits/n, st.bytes/1024.0/1024.0);
         };
         log("ubatch <= 8", stats_small);
+        if (stage_ig >= 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: staging graphs that evicted the shared slots: %zu\n", stage_evictions);
+        }
         log("ubatch  > 8", stats_large);
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
@@ -1568,6 +1652,10 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
 
 ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const {
     return pimpl->get_scales(w, kind);
+}
+
+void llama_moe_cache::bind_staging(ggml_backend_sched_t sched, const std::vector<ggml_backend_t> & backends) {
+    pimpl->bind_staging(sched, backends);
 }
 
 bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
