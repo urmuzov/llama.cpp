@@ -1,4 +1,6 @@
 #include "models.h"
+
+#include <thread>
 #include "llama-impl.h"
 
 #include "llama-kv-cache-dsv4.h"
@@ -310,8 +312,21 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
         // hash all Engram layers first so a lazily read table gets one batched readahead before the first gather
         std::vector<std::vector<int32_t>> ids(engram_ids.size());
         std::vector<int32_t> all;
+        if (ubatch->n_tokens >= 2048 && engram_ids.size() > 1) {
+            // large batches: one thread per Engram layer
+            std::vector<std::thread> workers;
+            for (size_t e = 0; e < engram_ids.size(); ++e) {
+                workers.emplace_back([&, e]() { model.engram_hash((int) e, *ubatch, prev, ids[e]); });
+            }
+            for (auto & w : workers) {
+                w.join();
+            }
+        } else {
+            for (size_t e = 0; e < engram_ids.size(); ++e) {
+                model.engram_hash((int) e, *ubatch, prev, ids[e]);
+            }
+        }
         for (size_t e = 0; e < engram_ids.size(); ++e) {
-            model.engram_hash((int) e, *ubatch, prev, ids[e]);
             all.insert(all.end(), ids[e].begin(), ids[e].end());
         }
         if (model.can_prefetch.count(model.per_layer_tok_embd)) {
