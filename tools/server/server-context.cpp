@@ -4477,7 +4477,18 @@ private:
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
-                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
+                            // LLAMA_SERVER_LAST_USER_CKPT_MIN=N: no break at the last user message when fewer than N prompt tokens
+                            // follow it. Append-only clients (agents) resume from the checkpoint near the end of the previous
+                            // prompt, so the last-user checkpoint only serves edits of that message, while the extra batch
+                            // costs a full pass over the CPU experts (~1 s on DeepSeek V4.1 with --n-cpu-moe).
+                            static const int64_t last_user_min = [] {
+                                const char * v = getenv("LLAMA_SERVER_LAST_USER_CKPT_MIN");
+                                return v != nullptr ? (int64_t) atoll(v) : (int64_t) 0;
+                            }();
+                            const bool skip_last_user = pos == last_user_pos && !checkpoints.empty() &&
+                                (int64_t) slot.task->n_tokens() - pos < last_user_min;
+
+                            if ((pos == last_user_pos && !skip_last_user) || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
                                 break;
                             }
                         }
