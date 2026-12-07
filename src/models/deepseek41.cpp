@@ -409,6 +409,13 @@ ggml_tensor * llama_model_deepseek41::graph::build_engram(
 }
 
 ggml_tensor * llama_model_deepseek41::graph::mask_rows(ggml_tensor * mask, int64_t t0, int64_t n) {
+    if (mask->op == GGML_OP_DSV4_VIS_MASK) {
+        // generated on the device: a new chunk for each consumer, so it is freed after its use
+        ggml_tensor * nv = mask->src[0];
+        GGML_ASSERT(nv->ne[1] == 1);
+        nv = ggml_view_3d(ctx0, nv, n, 1, nv->ne[2], nv->nb[1], nv->nb[2], t0*nv->nb[0]);
+        return ggml_dsv4_vis_mask(ctx0, nv, mask->ne[0], mask->type, ((const int32_t *) mask->op_params)[0]);
+    }
     ggml_tensor *& v = mask_rows_of[{mask, t0, n}];
     if (!v) {
         GGML_ASSERT(mask->ne[2] == 1);
@@ -603,7 +610,8 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                         s2 = ggml_concat(ctx0, s2, ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_blk*bs - n_comp, nc*n_stream), -INFINITY), 0);
                     }
                     ggml_tensor * bmax = ggml_pool_1d(ctx0, s2, GGML_OP_POOL_MAX, bs, bs, 0);
-                    bmax = ggml_add(ctx0, ggml_reshape_4d(ctx0, bmax, n_blk, nc, 1, n_stream), rows(cand_pin));
+                    bmax = ggml_add(ctx0, ggml_reshape_4d(ctx0, bmax, n_blk, nc, 1, n_stream),
+                            cand_pin->op == GGML_OP_DSV4_VIS_MASK ? mask_rows(cand_pin, t0, nc) : rows(cand_pin));
                     cb(bmax, "cand_block_score", il);
                     parts_sel.push_back(ggml_top_k(ctx0, bmax, std::min<int64_t>(hparams.dsv41_cand_topk_blocks, n_blk)));
                 } else if (use_blk) {
@@ -880,10 +888,15 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         const auto & ci = inp41->cand_csa ? inp_dsv4->get_csa() : inp_dsv4->get_hca();
         if (ci.kq_mask) {
             const int64_t bs = hparams.dsv41_cand_block_size;
-            cand_pin = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, (ci.kq_mask->ne[0] + bs - 1)/bs, ci.kq_mask->ne[1], 1, ci.kq_mask->ne[3]);
-            ggml_set_input(cand_pin);
-            ggml_set_name(cand_pin, "cand_pin");
-            inp41->cand_pin = cand_pin;
+            if (ci.kq_mask->op == GGML_OP_DSV4_VIS_MASK) {
+                cand_pin = ggml_dsv4_vis_mask(ctx0, ci.kq_mask->src[0], (ci.kq_mask->ne[0] + bs - 1)/bs, GGML_TYPE_F32, bs);
+                ggml_set_name(cand_pin, "cand_pin");
+            } else {
+                cand_pin = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, (ci.kq_mask->ne[0] + bs - 1)/bs, ci.kq_mask->ne[1], 1, ci.kq_mask->ne[3]);
+                ggml_set_input(cand_pin);
+                ggml_set_name(cand_pin, "cand_pin");
+                inp41->cand_pin = cand_pin;
+            }
         }
     }
     res->add_input(std::move(inp41));

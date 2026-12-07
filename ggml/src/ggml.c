@@ -1107,6 +1107,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_PRE",
     "DSV4_HC_POST",
     "TOP_K_MASK",
+    "DSV4_VIS_MASK",
 
     "UNARY",
 
@@ -1128,7 +1129,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1224,6 +1225,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_pre(x, weights)",
     "dsv4_hc_post(x, residual, post, comb)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
+    "dsv4_vis_mask(n_vis)",
 
     "unary(x)",
 
@@ -1245,7 +1247,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6880,6 +6882,29 @@ struct ggml_tensor * ggml_top_k_mask(
     result->src[2] = score;
     result->src[3] = blocks;
     result->src[4] = extra;
+
+    return result;
+}
+
+// ggml_dsv4_vis_mask
+
+struct ggml_tensor * ggml_dsv4_vis_mask(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * n_vis,
+        int64_t               n_kv,
+        enum ggml_type        type,
+        int32_t               block) {
+    GGML_ASSERT(n_vis->type == GGML_TYPE_I32);
+    GGML_ASSERT(n_vis->ne[3] == 1);
+    GGML_ASSERT(type == GGML_TYPE_F16 || type == GGML_TYPE_F32);
+    GGML_ASSERT(block >= 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, type, n_kv, n_vis->ne[0], n_vis->ne[1], n_vis->ne[2]);
+
+    ggml_set_op_params_i32(result, 0, block);
+
+    result->op     = GGML_OP_DSV4_VIS_MASK;
+    result->src[0] = n_vis;
 
     return result;
 }

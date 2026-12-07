@@ -416,6 +416,7 @@ extern "C" {
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
+        GGML_OP_DSV4_VIS_MASK,
 
         GGML_OP_UNARY,
 
@@ -2597,6 +2598,21 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+
+    // visibility mask from the number of visible cells of each row
+    //
+    // n_vis: [ne1, ne2, ne3] i32
+    // res:   [n_kv, ne1, ne2, ne3] of type
+    //
+    // block == 0: res[c, i] = c < n_vis[i] ? 0 : -inf
+    // block >  0: res[c, i] = n_vis[i] > 0 && c == (n_vis[i] - 1)/block ? 1e30 : 0
+    //
+    GGML_API struct ggml_tensor * ggml_dsv4_vis_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * n_vis,
+            int64_t               n_kv,
+            enum ggml_type        type,
+            int32_t               block);
 
     // custom operators
 

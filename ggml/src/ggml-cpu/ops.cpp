@@ -12801,3 +12801,62 @@ void ggml_compute_forward_lightning_indexer(
         }
     }
 }
+
+// ggml_compute_forward_dsv4_vis_mask
+
+void ggml_compute_forward_dsv4_vis_mask(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+
+    const int32_t block = ggml_get_op_params_i32(dst, 0);
+    const int64_t n_kv  = dst->ne[0];
+    const int64_t nr    = dst->ne[1]*dst->ne[2]*dst->ne[3];
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t dr  = (nr + nth - 1)/nth;
+    const int64_t ir0 = dr*ith;
+    const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    const ggml_fp16_t h_zero = GGML_CPU_FP32_TO_FP16(0.0f);
+    const ggml_fp16_t h_ninf = GGML_CPU_FP32_TO_FP16(-INFINITY);
+    const ggml_fp16_t h_pin  = GGML_CPU_FP32_TO_FP16(65504.0f);
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t i1 = ir % dst->ne[1];
+        const int64_t i2 = (ir / dst->ne[1]) % dst->ne[2];
+        const int64_t i3 = ir / (dst->ne[1]*dst->ne[2]);
+
+        const int32_t nv = *(const int32_t *) ((const char *) src0->data + i1*src0->nb[0] + i2*src0->nb[1] + i3*src0->nb[2]);
+        char * row = (char *) dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3];
+
+        if (block == 0) {
+            if (dst->type == GGML_TYPE_F32) {
+                float * d = (float *) row;
+                for (int64_t c = 0; c < n_kv; ++c) {
+                    d[c] = c < nv ? 0.0f : -INFINITY;
+                }
+            } else {
+                ggml_fp16_t * d = (ggml_fp16_t *) row;
+                for (int64_t c = 0; c < n_kv; ++c) {
+                    d[c] = c < nv ? h_zero : h_ninf;
+                }
+            }
+        } else {
+            const int64_t pin = nv > 0 ? (nv - 1)/block : -1;
+            if (dst->type == GGML_TYPE_F32) {
+                float * d = (float *) row;
+                for (int64_t c = 0; c < n_kv; ++c) {
+                    d[c] = c == pin ? 1e30f : 0.0f;
+                }
+            } else {
+                ggml_fp16_t * d = (ggml_fp16_t *) row;
+                for (int64_t c = 0; c < n_kv; ++c) {
+                    d[c] = c == pin ? h_pin : h_zero;
+                }
+            }
+        }
+    }
+}

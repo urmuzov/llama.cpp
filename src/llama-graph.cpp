@@ -1118,7 +1118,15 @@ static void dsv4_set_comp_inputs(
     dsv4_set_i32(inp.state_read_idxs, plan.state_read_idxs);
     dsv4_set_i64(inp.state_write_idxs, plan.state_write_idxs);
     dsv4_set_i32(inp.state_write_pos, plan.state_write_pos);
-    dsv4_set_kq_mask(inp.kq_mask, plan, n_tokens, n_stream);
+    if (inp.n_vis) {
+        if (inp.n_vis->buffer) {
+            GGML_ASSERT((int64_t) plan.n_visible.size() == ggml_nelements(inp.n_vis));
+            ggml_backend_tensor_set(inp.n_vis, plan.n_visible.data(), 0, ggml_nbytes(inp.n_vis));
+        }
+    } else {
+        dsv4_set_kq_mask(inp.kq_mask, plan, n_tokens, n_stream);
+    }
+    GGML_UNUSED(n_stream);
 
     if (debug || dsv4_compress_debug()) {
         LLAMA_LOG_INFO("%s: %s n_tokens=%u, n_stream=%d, state_persist_dst=%s, state_write_pos=%s\n",
@@ -1211,8 +1219,21 @@ static void dsv4_build_comp_inputs(
         GGML_ASSERT(n_stream > 0);
         GGML_ASSERT(n_tokens%n_stream == 0);
 
-        inp.kq_mask = ggml_new_tensor_4d(ctx, (strcmp(name, "lid") == 0 || cparams.flash_attn) ? GGML_TYPE_F16 : GGML_TYPE_F32, plan.n_kv, n_tokens/n_stream, 1, n_stream);
-        ggml_set_input(inp.kq_mask);
+        const ggml_type type = (strcmp(name, "lid") == 0 || cparams.flash_attn) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        // the mask is [n_kv, tokens] but only depends on the visible count of each token: build it on the device
+        static const bool gen_mask = [] {
+            const char * env = getenv("LLAMA_DSV4_GEN_MASK");
+            return env == nullptr || atoi(env) != 0;
+        }();
+        if (gen_mask && strcmp(name, "lid") != 0) {
+            inp.n_vis = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, n_tokens/n_stream, 1, n_stream);
+            ggml_set_input(inp.n_vis);
+            ggml_set_name(inp.n_vis, (std::string("dsv4_") + name + "_n_vis").c_str());
+            inp.kq_mask = ggml_dsv4_vis_mask(ctx, inp.n_vis, plan.n_kv, type, 0);
+        } else {
+            inp.kq_mask = ggml_new_tensor_4d(ctx, type, plan.n_kv, n_tokens/n_stream, 1, n_stream);
+            ggml_set_input(inp.kq_mask);
+        }
         ggml_set_name(inp.kq_mask, (std::string("dsv4_") + name + "_kq_mask").c_str());
     }
 }
