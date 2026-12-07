@@ -935,6 +935,16 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
     switch (type_src0) {
         case GGML_TYPE_F32:
             if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
+                // GGML_CUDA_MMVF_F32_MAX: largest batch for MMVF with F32 weights (few-row weights like MoE routers
+                // give MMF too few tiles to fill the GPU)
+                static const int f32_max = getenv("GGML_CUDA_MMVF_F32_MAX") ? atoi(getenv("GGML_CUDA_MMVF_F32_MAX")) : -1;
+                if (f32_max >= 0) {
+                    return ne11 <= std::min<int64_t>(f32_max, MMVF_MAX_BATCH_SIZE);
+                }
+                // few rows (e.g. a MoE router, 384 x 5120): MMF has too few row tiles to fill the GPU, MMVF is 2-3x faster up to 8 columns
+                if (src0_ne[1] <= 1024) {
+                    return ne11 <= MMVF_MAX_BATCH_SIZE;
+                }
                 if (ampere_mma_available(cc)) {
                     return ne11 <= 3;
                 }
