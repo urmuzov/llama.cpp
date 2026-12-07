@@ -20,6 +20,7 @@
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -914,6 +915,29 @@ struct llama_moe_cache::impl {
                 d.split = (double) tensor_split[it - model.devices.begin()];
             }
             split_sum += d.split;
+        }
+        // LLAMA_MOE_CACHE_SPLIT=a,b,... replaces the split per model device (the layers can need another split than the cache)
+        if (const char * env = getenv("LLAMA_MOE_CACHE_SPLIT")) {
+            std::vector<double> ov;
+            std::string s = env;
+            for (size_t b = 0; b <= s.size(); ) {
+                const size_t e = std::min(s.find(',', b), s.size());
+                ov.push_back(std::atof(s.substr(b, e - b).c_str()));
+                b = e + 1;
+            }
+            split_sum = 0.0;
+            for (device & d : devices) {
+                if (d.host_bytes == 0) {
+                    continue;
+                }
+                ggml_backend_dev_t dev = ggml_backend_get_device(d.backend);
+                const auto it = std::find_if(model.devices.begin(), model.devices.end(), [&](const llama_device & ld) { return ld.dev == dev; });
+                GGML_ASSERT(it != model.devices.end());
+                const size_t i = it - model.devices.begin();
+                d.split = i < ov.size() ? ov[i] : 0.0;
+                split_sum += d.split;
+            }
+            LLAMA_LOG_INFO("%s: LLAMA_MOE_CACHE_SPLIT=%s\n", __func__, env);
         }
         if (split_sum == 0.0) {
             // the devices do not report their free memory
