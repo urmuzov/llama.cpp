@@ -1,5 +1,13 @@
 # llama.cpp
 
+> [!NOTE]
+> **This is the `base` branch of a personal llama.cpp fork, not upstream.** It carries model-independent changes for
+> MoE models whose routed experts stay in system RAM (`--n-cpu-moe`) on one or more GPUs: expert-weight staging for
+> large batches (uploaded on a second stream, ahead of use, over every GPU's PCIe link), staging inside the MoE cache,
+> MXFP4 in the tiled AVX512-VNNI CPU matmul, a per-device MoE cache split, a faster F32 matrix-vector path for MoE
+> routers, and optional timing logs. Model branches (e.g. `deepseek41`) build on it. Rebased on upstream `master`
+> regularly; each commit message lists its switches and the measurement behind it.
+
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
 
 <div align="center">
