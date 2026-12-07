@@ -806,17 +806,20 @@ struct llama_moe_cache::impl {
     std::vector<moe_cache_lru::fill> fills;
     std::vector<moe_cache_lru::fill> cpu;
 
-    // LLAMA_MOE_CACHE_STAGE=<backend index>: the last stage_n slots of the banks of that GPU double as the weight
+    // LLAMA_MOE_CACHE_STAGE=<backend index>[:<index>...]: the last slots of the banks of these GPUs double as the weight
     // staging slots of the scheduler (one bank per staging slot); a graph that stages weights evicts them first
+    // one entry per GPU whose staging lives in the cache: group, first slot, number of slots
+    struct stage_range { int32_t ig, first, n; };
+    std::vector<stage_range> stage_ranges;
     int32_t stage_ig = -1;
-    int32_t stage_first = 0;
-    int32_t stage_n = 0;
 
     static void stage_evict_cb(void * ud) {
         impl * self = (impl *) ud;
-        group & g = self->groups[self->stage_ig];
-        for (int32_t s = self->stage_first; s < self->stage_first + self->stage_n; ++s) {
-            g.lru.evict_slot(s);
+        for (const stage_range & r : self->stage_ranges) {
+            group & g = self->groups[r.ig];
+            for (int32_t s = r.first; s < r.first + r.n; ++s) {
+                g.lru.evict_slot(s);
+            }
         }
         self->stage_evictions++;
     }
@@ -827,16 +830,25 @@ struct llama_moe_cache::impl {
         if (v == nullptr || *v == '\0') {
             return;
         }
-        const int bi = atoi(v);
-        if (bi < 0 || bi >= (int) backends.size()) {
-            return;
+        // a list of backend indices: LLAMA_MOE_CACHE_STAGE=1 or =1:0 (or 1,0)
+        std::string list = v;
+        for (size_t pos = 0; pos <= list.size(); ) {
+            const size_t end = std::min(list.find_first_of(",:", pos), list.size());
+            const int bi = atoi(list.substr(pos, end - pos).c_str());
+            pos = end + 1;
+            if (bi >= 0 && bi < (int) backends.size()) {
+                bind_staging_one(sched, backends[bi]);
+            }
         }
+    }
+
+    void bind_staging_one(ggml_backend_sched_t sched, ggml_backend_t backend) {
         const char * env_slots = getenv("GGML_SCHED_STAGE_SLOTS");
         const int n_stage = std::max(1, env_slots ? atoi(env_slots) : 2);
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             group & g = groups[ig];
             device & d = devices[g.id];
-            if (d.backend != backends[bi] || (int) g.banks.size() < n_stage || !d.buf) {
+            if (d.backend != backend || (int) g.banks.size() < n_stage || !d.buf) {
                 continue;
             }
             // a staging slot holds one host expert tensor of a layer, with the device's allocation padding
@@ -855,9 +867,9 @@ struct llama_moe_cache::impl {
                 LLAMA_LOG_WARN("%s: MoE cache too small to hold the weight staging slots (%d slots, need %d)\n", __func__, g.n_slots, r);
                 return;
             }
-            stage_ig    = (int32_t) ig;
-            stage_n     = r;
-            stage_first = g.n_slots - r;
+            stage_ig = (int32_t) ig;
+            const int32_t stage_first = g.n_slots - r;
+            stage_ranges.push_back({ (int32_t) ig, stage_first, r });
             std::vector<void *> bases;
             for (int k = 0; k < n_stage; ++k) {
                 bases.push_back((char *) g.banks[k]->data + (size_t) stage_first*nb2);

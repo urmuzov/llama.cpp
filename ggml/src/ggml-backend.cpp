@@ -1301,6 +1301,7 @@ struct ggml_backend_sched {
     char *                stage_ext_base[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_STAGE_SLOTS];
     size_t                stage_ext_size[GGML_SCHED_MAX_BACKENDS];
     int                   stage_ext_n   [GGML_SCHED_MAX_BACKENDS];
+    int64_t stage_min_tokens_ext;
     ggml_backend_sched_stage_mem_callback stage_ext_cb;
     void *                stage_ext_cb_ud;
 };
@@ -1434,9 +1435,29 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
                 // check if a backend with higher prio wants to offload the op
                 if (sched->op_offload && src_backend_id == sched->n_backends - 1 && ggml_backend_buffer_is_host(src->buffer)) {
                     // GGML_SCHED_OFFLOAD_BACKEND=i: prefer backend i for the offloaded ops (e.g. the GPU with more free memory)
-                    static const int off_pref = getenv("GGML_SCHED_OFFLOAD_BACKEND") ? atoi(getenv("GGML_SCHED_OFFLOAD_BACKEND")) : -1;
+                    // GGML_SCHED_OFFLOAD_BACKEND=alt: layer i on backend i % (number of GPUs), so the uploads use every PCIe link
+                    static const char * off_env = getenv("GGML_SCHED_OFFLOAD_BACKEND");
+                    static const bool off_alt  = off_env && strcmp(off_env, "alt") == 0;
+                    static const int off_pref = off_env && !off_alt ? atoi(off_env) : -1;
                     // only the large batches whose weights are staged (a draft model with small batches keeps the default)
-                    const bool off_large = tensor->op == GGML_OP_MUL_MAT_ID && tensor->src[2] && tensor->src[2]->ne[1] >= sched->stage_min_tokens;
+                    bool ext_any = false;
+                    for (int b = 0; b < sched->n_backends; b++) {
+                        ext_any = ext_any || sched->stage_ext_buf[b] != NULL;
+                    }
+                    const bool off_large = tensor->op == GGML_OP_MUL_MAT_ID && tensor->src[2] &&
+                        tensor->src[2]->ne[1] >= (ext_any ? sched->stage_min_tokens_ext : sched->stage_min_tokens);
+                    if (off_alt && off_large && src_backend_id > 0) {
+                        // the layer number is the suffix of the node name (e.g. ffn_moe_gate-12)
+                        const char * dash = strrchr(tensor->name, '-');
+                        const int il = dash ? atoi(dash + 1) : -1;
+                        if (il >= 0) {
+                            const int b = il % src_backend_id; // the backends before the CPU
+                            if (ggml_backend_supports_op(sched->backends[b], tensor) && ggml_backend_offload_op(sched->backends[b], tensor)) {
+                                SET_CAUSE(tensor, "1.off");
+                                return b;
+                            }
+                        }
+                    }
                     if (off_pref >= 0 && off_pref < src_backend_id && off_large &&
                         ggml_backend_supports_op(sched->backends[off_pref], tensor) && ggml_backend_offload_op(sched->backends[off_pref], tensor)) {
                         SET_CAUSE(tensor, "1.off");
@@ -2189,7 +2210,7 @@ static void ggml_backend_sched_stage_weights(ggml_backend_sched_t sched) {
             seen.push_back(input);
             struct ggml_tensor * input_cpy = tensor_copy(input, b, sched->cur_copy);
             const struct ggml_tensor * mmid = ggml_backend_sched_stage_mmid(split, input_cpy);
-            large = large && mmid->src[2]->ne[1] >= sched->stage_min_tokens;
+            large = large && mmid->src[2]->ne[1] >= (sched->stage_ext_buf[b] ? sched->stage_min_tokens_ext : sched->stage_min_tokens);
             off = GGML_PAD(off, align) + ggml_backend_buft_get_alloc_size(sched->bufts[b], input_cpy);
             any = true;
         }
@@ -2951,6 +2972,10 @@ ggml_backend_sched_t ggml_backend_sched_new(
         sched->stage_enabled = env == NULL || atoi(env) != 0;
         const char * env_min = getenv("GGML_SCHED_STAGE_MIN_TOKENS");
         sched->stage_min_tokens = env_min ? atoll(env_min) : 4096;
+        // GGML_SCHED_STAGE_MIN_TOKENS_EXT: the smallest staged batch when the staging memory is lent by its owner
+        // (the MoE cache); other schedulers (e.g. a draft model) keep GGML_SCHED_STAGE_MIN_TOKENS
+        const char * env_min_ext = getenv("GGML_SCHED_STAGE_MIN_TOKENS_EXT");
+        sched->stage_min_tokens_ext = env_min_ext ? atoll(env_min_ext) : sched->stage_min_tokens;
         sched->stage_early = new std::vector<std::pair<struct ggml_tensor *, int>>();
         const char * env_chunk = getenv("GGML_SCHED_STAGE_CHUNK_MB");
         sched->stage_chunk = (size_t) (env_chunk ? atoll(env_chunk) : 64) << 20;
