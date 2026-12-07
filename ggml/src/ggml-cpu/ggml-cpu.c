@@ -1817,6 +1817,8 @@ static void ggml_compute_forward_mul_mat_id(
         *current_chunk_ctr = nth;
     }
 
+    ggml_tiled_mmid_prepare(params, dst, tiled_scratch);
+
     ggml_barrier(params->threadpool);
 
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {

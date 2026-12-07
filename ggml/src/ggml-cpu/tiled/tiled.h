@@ -26,6 +26,10 @@ bool ggml_compute_forward_mul_mat_id_tiled(const struct ggml_compute_params * pa
                                            const int32_t *                    expert_rows,
                                            char *                             scratch);
 
+// MUL_MAT_ID with mxfp4 experts: quantize src1 to q8_K into the scratch once, all threads, before the barrier
+// that precedes the expert loop (no-op for the other types)
+void ggml_tiled_mmid_prepare(const struct ggml_compute_params * params, struct ggml_tensor * dst, char * scratch);
+
 #ifdef __cplusplus
 }
 #endif
