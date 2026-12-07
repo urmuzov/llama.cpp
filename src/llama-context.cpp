@@ -670,6 +670,15 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             // but is still wrong for cases like --no-kv-offload.
             ggml_backend_dev_t device_layer = model.dev_layer(node.il);
 
+            // at a device boundary the scheduler can put the fused op of the first layer of a device on the previous device
+            // (its input lives there): fine if that device supports it - only a fallback to the CPU means missing support
+            if (device_fused != device_layer && backend_fused != nullptr && device_layer != nullptr &&
+                    ggml_backend_dev_type(device_fused) != GGML_BACKEND_DEVICE_TYPE_CPU &&
+                    ggml_backend_supports_op(backend_fused, node.tensor)) {
+                LLAMA_LOG_INFO("%s: layer %d (%s): %s placed on %s, which supports it\n", func, node.il,
+                        ggml_backend_dev_name(device_layer), probe.name, ggml_backend_dev_name(device_fused));
+                continue;
+            }
             if (device_fused != device_layer) {
                 LLAMA_LOG_WARN("%s: layer %d is assigned to device %s but %s "
                         "is assigned to device %s (usually due to missing support)\n",
