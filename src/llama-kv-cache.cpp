@@ -1,4 +1,5 @@
 #include "llama-kv-cache.h"
+#include <thread>
 
 #include "llama-impl.h"
 #include "llama-io.h"
@@ -1711,6 +1712,10 @@ struct args_set_input_attn_mask {
 
     // every token of a sequence reuses the mask row of the first one (dspark draft blocks)
     bool block_uniform;
+
+    // range of the tokens of each stream filled by this call (the rows can be filled by several threads)
+    int64_t ii0 = 0;
+    int64_t ii1 = -1;
 };
 
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
@@ -1755,7 +1760,8 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
         const int32_t * rows = rows_all ? rows_all + s*n_kv : nullptr;
 
-        for (uint32_t ii = 0; ii < n_tps; ++ii) {
+        const int64_t ii1 = args.ii1 < 0 ? n_tps : args.ii1;
+        for (uint32_t ii = args.ii0; ii < ii1; ++ii) {
             const uint32_t i = s*n_tps + ii;
 
             const llama_seq_id seq_id = ubatch->seq_id[i][0];
@@ -1980,10 +1986,33 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.block_uniform    =*/ attn_mask.block_uniform,
         };
 
-        if (dst->type == GGML_TYPE_F16) {
-            set_input_attn_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);
+        const auto fill = [&](const args_set_input_attn_mask & a) {
+            if (dst->type == GGML_TYPE_F16) {
+                set_input_attn_mask_impl<ggml_fp16_t>(a, (ggml_fp16_t *) dst->data, causal_attn);
+            } else {
+                set_input_attn_mask_impl<float>(a, (float *) dst->data, causal_attn);
+            }
+        };
+
+        // large batches: [n_kv, n_tokens] is hundreds of MB, fill the rows in parallel
+        const int n_thr = std::min<int>(16, std::max<int>(1, (int) std::thread::hardware_concurrency()/4));
+        if (n_tps >= 2048 && n_thr > 1 && !hparams.use_alibi) {
+            std::vector<std::thread> workers;
+            const int64_t per = (n_tps + n_thr - 1)/n_thr;
+            for (int t = 0; t < n_thr; ++t) {
+                args_set_input_attn_mask a = args;
+                a.ii0 = t*per;
+                a.ii1 = std::min<int64_t>(n_tps, (t + 1)*per);
+                if (a.ii0 >= a.ii1) {
+                    break;
+                }
+                workers.emplace_back([&fill, a]() { fill(a); });
+            }
+            for (auto & w : workers) {
+                w.join();
+            }
         } else {
-            set_input_attn_mask_impl<float>(args, (float *) dst->data, causal_attn);
+            fill(args);
         }
 
         //const int64_t t_end = ggml_time_us();
