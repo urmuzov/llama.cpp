@@ -394,6 +394,13 @@ extern "C" {
     // Set a callback to be called when the inputs weights of a split are being copied
     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
 
+    // weight staging (GGML_SCHED_STAGE) of a backend in memory owned by the caller: n_slots slots of slot_size bytes in buf
+    // cb is called before a graph writes them (after the backends are synchronized)
+    typedef void (*ggml_backend_sched_stage_mem_callback)(void * user_data);
+    GGML_API void                 ggml_backend_sched_set_stage_memory(ggml_backend_sched_t sched, ggml_backend_t backend, ggml_backend_buffer_t buf,
+                                                                      void * const * slot_bases, size_t slot_size, int n_slots,
+                                                                      ggml_backend_sched_stage_mem_callback cb, void * user_data);
+
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
 

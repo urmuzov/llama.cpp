@@ -1296,6 +1296,13 @@ struct ggml_backend_sched {
     ggml_backend_event_t  stage_free [GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_STAGE_SLOTS]; // recorded on the backend after the last read
     bool                  stage_free_valid[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_STAGE_SLOTS];
     int                   stage_pending[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_STAGE_SLOTS]; // split whose upload is in flight, -1 if none
+    // staging slots in memory owned by someone else (ggml_backend_sched_set_stage_memory), e.g. part of a weight cache
+    ggml_backend_buffer_t stage_ext_buf [GGML_SCHED_MAX_BACKENDS];
+    char *                stage_ext_base[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_STAGE_SLOTS];
+    size_t                stage_ext_size[GGML_SCHED_MAX_BACKENDS];
+    int                   stage_ext_n   [GGML_SCHED_MAX_BACKENDS];
+    ggml_backend_sched_stage_mem_callback stage_ext_cb;
+    void *                stage_ext_cb_ud;
 };
 
 #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
@@ -2196,7 +2203,8 @@ static void ggml_backend_sched_stage_weights(ggml_backend_sched_t sched) {
         bool fits = true;
         for (int b = 0; b < sched->n_backends; b++) {
             const size_t slot_b = GGML_PAD(need[b], ggml_backend_buft_get_alignment(sched->bufts[b]));
-            fits = fits && (need[b] == 0 || (sched->stage_buf[b] && ggml_backend_buffer_get_size(sched->stage_buf[b]) >= slot_b*sched->stage_slots));
+            const bool ext_b = sched->stage_ext_buf[b] && sched->stage_ext_n[b] >= sched->stage_slots && sched->stage_ext_size[b] >= slot_b;
+            fits = fits && (need[b] == 0 || ext_b || (sched->stage_buf[b] && ggml_backend_buffer_get_size(sched->stage_buf[b]) >= slot_b*sched->stage_slots));
         }
         if (!fits) {
             return;
@@ -2220,8 +2228,51 @@ static void ggml_backend_sched_stage_weights(ggml_backend_sched_t sched) {
         return;
     }
 
+    auto init_cpy = [&](int b) {
+        if (sched->stage_cpy[b]) {
+            return;
+        }
+        ggml_backend_dev_t dev = ggml_backend_get_device(sched->backends[b]);
+        sched->stage_cpy[b] = ggml_backend_dev_init(dev, NULL);
+        bool ok = sched->stage_cpy[b] && sched->stage_cpy[b]->iface.set_tensor_async;
+        for (int s = 0; s < n_slots && ok; s++) {
+            sched->stage_ready[b][s] = ggml_backend_event_new(dev);
+            sched->stage_free[b][s]  = ggml_backend_event_new(dev);
+            ok = sched->stage_ready[b][s] && sched->stage_free[b][s];
+        }
+        if (!ok) {
+            GGML_LOG_WARN("%s: %s has no second stream with events, the staged weights are not uploaded ahead\n", __func__, ggml_backend_name(sched->backends[b]));
+        }
+        for (int s = 0; s < n_slots; s++) {
+            sched->stage_free_valid[b][s] = false;
+        }
+    };
+    bool ext_used = false;
+    bool ext[GGML_SCHED_MAX_BACKENDS] = { false };
     for (int b = 0; b < sched->n_backends; b++) {
-        if (need[b] == 0 || (sched->stage_buf[b] && ggml_backend_buffer_get_size(sched->stage_buf[b]) >= need[b])) {
+        if (need[b] > 0 && sched->stage_ext_buf[b] && sched->stage_ext_n[b] >= n_slots && sched->stage_ext_size[b] >= slot[b]) {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                GGML_LOG_INFO("%s: %10s weight staging in external memory (%d slots of %.2f MiB, need %.2f MiB)\n", __func__,
+                        ggml_backend_name(sched->backends[b]), n_slots, sched->stage_ext_size[b]/1024.0/1024.0, slot[b]/1024.0/1024.0);
+            }
+            ext[b] = true;
+            ext_used = true;
+            sched->stage_slot_size[b] = slot[b];
+            init_cpy(b);
+        }
+    }
+    if (ext_used && sched->stage_ext_cb) {
+        // the owner of the memory gives it up for this graph (e.g. drops the cached data in it)
+        for (int b = 0; b < sched->n_backends; b++) {
+            ggml_backend_synchronize(sched->backends[b]);
+        }
+        sched->stage_ext_cb(sched->stage_ext_cb_ud);
+    }
+
+    for (int b = 0; b < sched->n_backends; b++) {
+        if (ext[b] || need[b] == 0 || (sched->stage_buf[b] && ggml_backend_buffer_get_size(sched->stage_buf[b]) >= need[b])) {
             if (need[b] > 0) {
                 sched->stage_slot_size[b] = slot[b];
             }
@@ -2274,7 +2325,8 @@ static void ggml_backend_sched_stage_weights(ggml_backend_sched_t sched) {
         }
         const size_t align = ggml_backend_buft_get_alignment(sched->bufts[b]);
         const int    s     = n_staged[b] % n_slots;
-        char * base = (char *) ggml_backend_buffer_get_base(sched->stage_buf[b]) + s*slot[b];
+        char * base = ext[b] ? sched->stage_ext_base[b][s] : (char *) ggml_backend_buffer_get_base(sched->stage_buf[b]) + s*slot[b];
+        ggml_backend_buffer_t sbuf = ext[b] ? sched->stage_ext_buf[b] : sched->stage_buf[b];
         size_t off = 0;
         for (int j = 0; j < split->n_inputs; j++) {
             struct ggml_tensor * input = split->inputs[j];
@@ -2283,7 +2335,7 @@ static void ggml_backend_sched_stage_weights(ggml_backend_sched_t sched) {
             }
             struct ggml_tensor * input_cpy = tensor_copy(input, b, sched->cur_copy);
             off = GGML_PAD(off, align);
-            input_cpy->buffer = sched->stage_buf[b];
+            input_cpy->buffer = sbuf;
             input_cpy->data   = base + off;
             off += ggml_backend_buft_get_alloc_size(sched->bufts[b], input_cpy);
             split->staged = true;
@@ -2698,7 +2750,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 sync_at_end[e.second] = true;
             }
             for (int b = 0; b < sched->n_backends; b++) {
-                if (sched->stage_buf[b]) {
+                if (sched->stage_buf[b] || sched->stage_ext_buf[b]) {
                     // one upload per slot ahead
                     for (int n = 1; n <= sched->stage_slots; n++) {
                         const int k = ggml_backend_sched_nth_staged(sched, -1, b, n);
@@ -2786,7 +2838,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         if (split->staged && sched->stage_free[split_backend_id][split->stage_slot] != NULL && !sched->callback_eval) {
             for (int k = 0; k < split->graph.n_nodes; k++) {
                 const struct ggml_tensor * node = split->graph.nodes[k];
-                if (node->op == GGML_OP_MUL_MAT_ID && node->src[0]->buffer == sched->stage_buf[split_backend_id]) {
+                const char * ext_base = sched->stage_ext_buf[split_backend_id] ? sched->stage_ext_base[split_backend_id][split->stage_slot] : nullptr;
+                const bool in_ext = ext_base && node->src[0]->buffer == sched->stage_ext_buf[split_backend_id] &&
+                    (const char *) node->src[0]->data >= ext_base && (const char *) node->src[0]->data < ext_base + sched->stage_ext_size[split_backend_id];
+                if (node->op == GGML_OP_MUL_MAT_ID && (in_ext || node->src[0]->buffer == sched->stage_buf[split_backend_id])) {
                     stage_end = k;
                 }
             }
@@ -3099,6 +3154,20 @@ void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(sched);
     sched->callback_eval = callback;
     sched->callback_eval_user_data = user_data;
+}
+
+void ggml_backend_sched_set_stage_memory(ggml_backend_sched_t sched, ggml_backend_t backend, ggml_backend_buffer_t buf,
+        void * const * slot_bases, size_t slot_size, int n_slots, ggml_backend_sched_stage_mem_callback cb, void * user_data) {
+    const int b = ggml_backend_sched_backend_id(sched, backend);
+    GGML_ASSERT(b >= 0 && n_slots <= GGML_SCHED_MAX_STAGE_SLOTS);
+    sched->stage_ext_buf[b]  = buf;
+    sched->stage_ext_size[b] = slot_size;
+    sched->stage_ext_n[b]    = n_slots;
+    for (int s = 0; s < n_slots; s++) {
+        sched->stage_ext_base[b][s] = (char *) slot_bases[s];
+    }
+    sched->stage_ext_cb    = cb;
+    sched->stage_ext_cb_ud = user_data;
 }
 
 void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data) {
