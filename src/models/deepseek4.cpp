@@ -370,7 +370,21 @@ llama_model_deepseek4::graph::build_hc_mixes(
 
     ggml_tensor * flat = ggml_reshape_2d(ctx0, x, hc_dim, nt);
     ggml_tensor * flat_norm = ggml_rms_norm(ctx0, flat, norm_rms_eps);
-    ggml_tensor * mixes = build_lora_mm(hc_fn, flat_norm);
+    // LLAMA_DSV4_HC_SPLITK=S (default 16, 0 = off): for a few tokens, split the hc_dim reduction into S batched chunks and sum them: the
+    // [hc_dim, 24] projection alone gives a matrix-vector kernel only 24 blocks
+    static const int hc_splitk = getenv("LLAMA_DSV4_HC_SPLITK") ? atoi(getenv("LLAMA_DSV4_HC_SPLITK")) : 16;
+    ggml_tensor * mixes = nullptr;
+    if (hc_splitk > 1 && nt <= 8 && hc_dim % hc_splitk == 0 && hc_fn->type == GGML_TYPE_F32 && (loras == nullptr || loras->empty())) {
+        const int64_t S  = hc_splitk;
+        const int64_t kc = hc_dim/S;
+        ggml_tensor * a = ggml_view_3d(ctx0, hc_fn, kc, hc_mix_dim, S, hc_fn->nb[1], kc*ggml_element_size(hc_fn), 0);
+        ggml_tensor * b = ggml_view_3d(ctx0, flat_norm, kc, nt, S, flat_norm->nb[1], kc*ggml_element_size(flat_norm), 0);
+        ggml_tensor * part = ggml_mul_mat(ctx0, a, b);                                      // [24, nt, S]
+        part = ggml_cont(ctx0, ggml_permute(ctx0, part, 1, 2, 0, 3));                       // [S, 24, nt]
+        mixes = ggml_reshape_2d(ctx0, ggml_sum_rows(ctx0, part), hc_mix_dim, nt);           // [24, nt]
+    } else {
+        mixes = build_lora_mm(hc_fn, flat_norm);
+    }
     cb(mixes, "hc_mixes", il);
 
     ggml_tensor * scale_pre  = dsv4_view_1d(ctx0, hc_scale, 1, 0);
