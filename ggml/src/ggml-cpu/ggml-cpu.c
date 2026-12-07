@@ -3257,6 +3257,14 @@ static int ggml_cpu_try_fuse_ops(
     return 0;
 }
 
+// GGML_CPU_PROF=N: every N graphs, log where the CPU graphs spend their time (thread 0, per op, barriers included)
+static int    cpu_prof_every = -1;
+static double cpu_prof_op[GGML_OP_COUNT];
+static int    cpu_prof_cnt[GGML_OP_COUNT];
+static double cpu_prof_wake, cpu_prof_total;
+static int    cpu_prof_graphs;
+static int64_t cpu_prof_kick;
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
@@ -3285,6 +3293,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
 #endif
 
+    const bool prof = cpu_prof_every > 0 && state->ith == 0;
+    int64_t pt = prof ? ggml_time_us() : 0;
+    if (prof) {
+        cpu_prof_wake += (pt - cpu_prof_kick)/1e3;
+    }
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
 
@@ -3314,6 +3327,12 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         if (node_n + 1 < cgraph->n_nodes) {
             ggml_barrier(state->threadpool);
+        }
+        if (prof) {
+            const int64_t pn = ggml_time_us();
+            cpu_prof_op[node->op] += (pn - pt)/1e3;
+            cpu_prof_cnt[node->op]++;
+            pt = pn;
         }
     }
 
@@ -3556,6 +3575,11 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
     int n_threads                               = cplan->n_threads;
     struct ggml_threadpool * threadpool = cplan->threadpool;
+    if (cpu_prof_every < 0) {
+        cpu_prof_every = getenv("GGML_CPU_PROF") ? atoi(getenv("GGML_CPU_PROF")) : 0;
+    }
+    const int64_t prof_t0 = cpu_prof_every > 0 ? ggml_time_us() : 0;
+    cpu_prof_kick = prof_t0;
 
     bool disposable_threadpool = false;
 
@@ -3614,6 +3638,24 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
     // don't leave affinity set on the main thread
     clear_numa_thread_affinity();
+
+    if (cpu_prof_every > 0) {
+        cpu_prof_total += (ggml_time_us() - prof_t0)/1e3;
+        if (++cpu_prof_graphs == cpu_prof_every) {
+            char buf[2048];
+            int n = snprintf(buf, sizeof(buf), "cpu_prof: %d graphs: %.2f ms/graph, thread start %.3f ms/graph |", cpu_prof_graphs,
+                cpu_prof_total/cpu_prof_graphs, cpu_prof_wake/cpu_prof_graphs);
+            for (int op = 0; op < GGML_OP_COUNT; op++) {
+                if (cpu_prof_cnt[op] > 0 && n < (int) sizeof(buf) - 80) {
+                    n += snprintf(buf + n, sizeof(buf) - n, " %s %.3f ms (%.1f)", ggml_op_name((enum ggml_op) op), cpu_prof_op[op]/cpu_prof_graphs,
+                        (double) cpu_prof_cnt[op]/cpu_prof_graphs);
+                }
+                cpu_prof_op[op] = 0; cpu_prof_cnt[op] = 0;
+            }
+            GGML_LOG_WARN("%s\n", buf);
+            cpu_prof_graphs = 0; cpu_prof_total = 0; cpu_prof_wake = 0;
+        }
+    }
 
     enum ggml_status ret = threadpool->ec;
 

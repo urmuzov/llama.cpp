@@ -24,6 +24,7 @@
 #include <unordered_set>
 #include <vector>
 #include <string>
+#include <map>
 
 #ifdef __APPLE__
 #include <sys/types.h>
@@ -2737,9 +2738,19 @@ static int ggml_backend_sched_next_staged(ggml_backend_sched_t sched, int after,
     return -1;
 }
 
+// GGML_SCHED_PROF=N: every N graphs, log the average time per graph spent copying split inputs and computing splits,
+// per backend (CPU compute is synchronous, GPU compute is the launch only)
+struct sched_prof_acc { double t_in[GGML_SCHED_MAX_BACKENDS] = {0}; double t_cmp[GGML_SCHED_MAX_BACKENDS] = {0}; int n_split[GGML_SCHED_MAX_BACKENDS] = {0}; double t_wall = 0, t_end = 0; int n = 0; };
+static std::map<int, sched_prof_acc> g_sched_prof_by;
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
+    static const int prof_every = getenv("GGML_SCHED_PROF") ? atoi(getenv("GGML_SCHED_PROF")) : 0;
+    // GGML_SCHED_PROF_MIN_SPLITS: only graphs with at least that many splits (e.g. the target model, not the draft)
+    static const int prof_min_splits = getenv("GGML_SCHED_PROF_MIN_SPLITS") ? atoi(getenv("GGML_SCHED_PROF_MIN_SPLITS")) : 0;
+    const bool prof_on = prof_every && sched->n_splits >= prof_min_splits;
+    const int64_t prof_t0 = prof_every ? ggml_time_us() : 0;
 
     int prev_backend_id = -1;
 
@@ -2798,6 +2809,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         if (stage_trace && split_id == 0) { stage_trace_graph++; }
         const bool tr = stage_trace && stage_trace_graph == stage_trace && split_id < 60;
         const int64_t tr0 = tr ? ggml_time_us() : 0;
+        const int64_t pf0 = prof_every ? ggml_time_us() : 0;
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
         bool host_read_pending = false;
@@ -2853,6 +2865,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        const int64_t pf1 = prof_every ? ggml_time_us() : 0;
         // a staged split also computes the nodes after its MoE (up to the next host weight): release the staging buffer
         // after the last node that reads it, so that the next upload overlaps with the rest of the split
         int stage_end = -1;
@@ -2920,6 +2933,21 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        static const int prof_dump = getenv("GGML_SCHED_PROF_DUMP") ? atoi(getenv("GGML_SCHED_PROF_DUMP")) : 0;
+        static int prof_graph_no = 0;
+        if (prof_on && split_id == 0) { prof_graph_no++; }
+        if (prof_on && prof_dump && prof_graph_no == prof_dump) {
+            const int64_t pf2 = ggml_time_us();
+            GGML_LOG_WARN("split_dump %3d %-6s nodes %4d in %2d: enter %8.3f inputs %7.3f compute %7.3f ms (%s)\n", split_id, ggml_backend_name(split_backend),
+                split->graph.n_nodes, split->n_inputs, (pf0 - prof_t0)/1e3, (pf1 - pf0)/1e3, (pf2 - pf1)/1e3, split->graph.n_nodes ? split->graph.nodes[0]->name : "");
+        }
+        if (prof_on) {
+            sched_prof_acc & g_sched_prof = g_sched_prof_by[sched->n_splits];
+            const int64_t pf2 = ggml_time_us();
+            g_sched_prof.t_in[split_backend_id]  += (pf1 - pf0)/1e3;
+            g_sched_prof.t_cmp[split_backend_id] += (pf2 - pf1)/1e3;
+            g_sched_prof.n_split[split_backend_id]++;
+        }
         // record the event of this split
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
@@ -2932,9 +2960,26 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         prev_backend_id = split_backend_id;
     }
 
+    const int64_t prof_t1 = prof_every ? ggml_time_us() : 0;
     for (int b = 0; b < sched->n_backends; b++) {
         if (sync_at_end[b]) {
             ggml_backend_synchronize(sched->backends[b]);
+        }
+    }
+    if (prof_on) {
+        sched_prof_acc & a = g_sched_prof_by[sched->n_splits];
+        a.t_end  += (ggml_time_us() - prof_t1)/1e3;
+        a.t_wall += (ggml_time_us() - prof_t0)/1e3;
+        if (++a.n == prof_every) {
+            std::string msg;
+            for (int b = 0; b < sched->n_backends; b++) {
+                char buf[160];
+                snprintf(buf, sizeof(buf), " | %s: %.1f splits, inputs %.2f ms, compute %.2f ms", ggml_backend_name(sched->backends[b]),
+                    (double) a.n_split[b]/a.n, a.t_in[b]/a.n, a.t_cmp[b]/a.n);
+                msg += buf;
+            }
+            GGML_LOG_WARN("sched_prof: %d graphs of %d splits: wall %.2f ms/graph, end sync %.2f%s\n", a.n, sched->n_splits, a.t_wall/a.n, a.t_end/a.n, msg.c_str());
+            a = sched_prof_acc();
         }
     }
 
