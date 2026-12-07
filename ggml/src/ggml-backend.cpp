@@ -2420,18 +2420,11 @@ static void ggml_backend_sched_stage_weights(ggml_backend_sched_t sched) {
                     continue;
                 }
                 ggml_backend_t ib = ggml_backend_sched_get_tensor_backend(sched, input);
-                if (pass == 0 && getenv("GGML_SCHED_STAGE_DEBUG") && strstr(input->name, "n_vis")) {
-                    const struct ggml_tensor * bs_ = input->view_src ? input->view_src : input;
-                    GGML_LOG_WARN("cand: split %d %s ib %s base_buf %p host %d data %p\n", i, input->name, ib ? ggml_backend_name(ib) : "null",
-                        (void *) bs_->buffer, bs_->buffer ? ggml_backend_buffer_is_host(bs_->buffer) : -1, input->data);
-                }
-                const struct ggml_tensor * base = input->view_src ? input->view_src : input;
                 // allocated later by the graph allocator, in host memory of the CPU backend
                 if (ib == NULL || ggml_backend_dev_type(ggml_backend_get_device(ib)) != GGML_BACKEND_DEVICE_TYPE_CPU ||
                     !ggml_backend_buft_is_host(ggml_backend_get_default_buffer_type(ib))) {
                     continue;
                 }
-                GGML_UNUSED(base);
                 struct ggml_tensor * input_cpy = tensor_copy(input, b, sched->cur_copy);
                 if (pass == 0) {
                     if (input_cpy->data != NULL) {
