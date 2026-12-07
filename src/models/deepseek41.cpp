@@ -805,8 +805,22 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                     };
                     ggml_tensor * q_c = ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], nc, q->nb[1], q->nb[2], t0*q->nb[2]);
 
-                    ggml_tensor * sel_mask = build_top_k_mask(mask_rows(ci.kq_mask, t0, nc), rows(top_k), "comp_top_k_mask", il);
-                    ggml_tensor * kq_mask  = ggml_concat(ctx0, mask_rows(raw_mask, t0, nc), sel_mask, 0);
+                    static const bool sparse_mask_env = dsv41_env_on("LLAMA_DSV4_SPARSE_MASK");
+                    ggml_tensor * kq_mask = nullptr;
+                    if (sparse_mask_env && ci.kq_mask->op == GGML_OP_DSV4_VIS_MASK && raw_mask->type == GGML_TYPE_F16) {
+                        // [window | compressed] mask in one pass from the picks and the visible counts
+                        // the input views are shared by all layers (one input copy per split, as mask_rows)
+                        ggml_tensor *  nv_all = ci.kq_mask->src[0];
+                        ggml_tensor *& nv     = mask_rows_of[{nv_all, t0, -nc}];
+                        if (!nv) {
+                            nv = ggml_view_1d(ctx0, nv_all, nc, t0*nv_all->nb[0]);
+                        }
+                        kq_mask = ggml_dsv4_sparse_mask(ctx0, mask_rows(raw_mask, t0, nc), rows(top_k), nv, n_comp);
+                        kq_mask = ggml_reshape_4d(ctx0, kq_mask, kq_mask->ne[0], nc, 1, 1);
+                    } else {
+                        ggml_tensor * sel_mask = build_top_k_mask(mask_rows(ci.kq_mask, t0, nc), rows(top_k), "comp_top_k_mask", il);
+                        kq_mask = ggml_concat(ctx0, mask_rows(raw_mask, t0, nc), sel_mask, 0);
+                    }
                     cb(kq_mask, "comp_kq_mask", il);
 
                     ggml_tensor * out_c = build_attn_mha(q_c, k_all, k_all, kq_mask, nullptr, nullptr, nullptr, layer.attn_sinks, nullptr, n_kv_max, kq_scale, il);

@@ -12860,3 +12860,46 @@ void ggml_compute_forward_dsv4_vis_mask(
         }
     }
 }
+
+// ggml_compute_forward_dsv4_sparse_mask
+
+void ggml_compute_forward_dsv4_sparse_mask(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * raw   = dst->src[0];
+    const ggml_tensor * top_k = dst->src[1];
+    const ggml_tensor * n_vis = dst->src[2];
+
+    const int64_t n_raw  = raw->ne[0];
+    const int64_t n_all  = dst->ne[0];
+    const int64_t n_top  = top_k->ne[0];
+    const int64_t n_rows = dst->ne[1];
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t dr  = (n_rows + nth - 1)/nth;
+    const int64_t ir0 = dr*ith;
+    const int64_t ir1 = MIN(ir0 + dr, n_rows);
+
+    const ggml_fp16_t h_zero = GGML_CPU_FP32_TO_FP16(0.0f);
+    const ggml_fp16_t h_ninf = GGML_CPU_FP32_TO_FP16(-INFINITY);
+
+    for (int64_t i = ir0; i < ir1; ++i) {
+        const ggml_fp16_t * r = (const ggml_fp16_t *) ((const char *) raw->data + i*raw->nb[1]);
+        const int32_t     * t = (const int32_t     *) ((const char *) top_k->data + i*top_k->nb[1]);
+        const int32_t      nv = *(const int32_t *) ((const char *) n_vis->data + i*n_vis->nb[0]);
+        ggml_fp16_t * d = (ggml_fp16_t *) ((char *) dst->data + i*dst->nb[1]);
+
+        memcpy(d, r, n_raw*sizeof(ggml_fp16_t));
+        for (int64_t c = n_raw; c < n_all; ++c) {
+            d[c] = h_ninf;
+        }
+        for (int64_t k = 0; k < n_top; ++k) {
+            const int32_t p = t[k];
+            if (p >= 0 && p < nv && n_raw + p < n_all) {
+                d[n_raw + p] = h_zero;
+            }
+        }
+    }
+}

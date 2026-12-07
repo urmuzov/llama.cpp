@@ -97,3 +97,67 @@ void ggml_cuda_op_dsv4_vis_mask(ggml_backend_cuda_context & ctx, ggml_tensor * d
             GGML_ABORT("unsupported type");
     }
 }
+
+// one block per row: copy the window part, fill the compressed part with -inf, then open the visible picks
+static __global__ void dsv4_sparse_mask_kernel(
+        const half * __restrict__ raw, const int32_t * __restrict__ top_k, const int32_t * __restrict__ n_vis, half * __restrict__ dst,
+        const int64_t n_raw, const int64_t n_all, const int64_t n_top,
+        const int64_t s_raw, const int64_t s_top, const int64_t s_vis, const int64_t s_dst, const bool vec) {
+    const int64_t i = blockIdx.x;
+    const half  * r = raw   + i*s_raw;
+    const int32_t * t = top_k + i*s_top;
+    half * d = dst + i*s_dst;
+    const half ninf = __float2half(-INFINITY);
+
+    if (vec && n_raw % 8 == 0) {
+        for (int64_t c = threadIdx.x*8; c < n_raw; c += blockDim.x*8) {
+            *(int4 *) (d + c) = *(const int4 *) (r + c);
+        }
+        __align__(16) half v[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            v[k] = ninf;
+        }
+        const int4 vi = *(const int4 *) v;
+        int64_t c0 = n_raw + threadIdx.x*8;
+        for (; c0 + 8 <= n_all; c0 += blockDim.x*8) {
+            *(int4 *) (d + c0) = vi;
+        }
+        // tail
+        for (int64_t c = n_all - (n_all - n_raw) % 8 + threadIdx.x; c < n_all && (n_all - n_raw) % 8 != 0; c += blockDim.x) {
+            if (c >= n_raw) {
+                d[c] = ninf;
+            }
+        }
+    } else {
+        for (int64_t c = threadIdx.x; c < n_all; c += blockDim.x) {
+            d[c] = c < n_raw ? r[c] : ninf;
+        }
+    }
+    __syncthreads();
+
+    const int32_t nv = n_vis[i*s_vis];
+    for (int64_t k = threadIdx.x; k < n_top; k += blockDim.x) {
+        const int32_t p = t[k];
+        if (p >= 0 && p < nv && n_raw + p < n_all) {
+            d[n_raw + p] = __float2half(0.0f);
+        }
+    }
+}
+
+void ggml_cuda_op_dsv4_sparse_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * raw   = dst->src[0];
+    const ggml_tensor * top_k = dst->src[1];
+    const ggml_tensor * n_vis = dst->src[2];
+
+    const bool vec = raw->nb[1] % 16 == 0 && dst->nb[1] % 16 == 0 && (uintptr_t) raw->data % 16 == 0 && (uintptr_t) dst->data % 16 == 0 &&
+        (dst->ne[0] - raw->ne[0]) >= 0;
+    // the -inf fill starts at n_raw: keep the 16-byte stores aligned
+    const bool vec_ok = vec && raw->ne[0] % 8 == 0;
+
+    dsv4_sparse_mask_kernel<<<dst->ne[1], 256, 0, ctx.stream()>>>(
+        (const half *) raw->data, (const int32_t *) top_k->data, (const int32_t *) n_vis->data, (half *) dst->data,
+        raw->ne[0], dst->ne[0], top_k->ne[0],
+        raw->nb[1]/sizeof(half), top_k->nb[1]/sizeof(int32_t), n_vis->nb[0]/sizeof(int32_t), dst->nb[1]/sizeof(half), vec_ok);
+    CUDA_CHECK(cudaGetLastError());
+}

@@ -417,6 +417,7 @@ extern "C" {
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
         GGML_OP_DSV4_VIS_MASK,
+        GGML_OP_DSV4_SPARSE_MASK,
 
         GGML_OP_UNARY,
 
@@ -2613,6 +2614,23 @@ extern "C" {
             int64_t               n_kv,
             enum ggml_type        type,
             int32_t               block);
+
+    // sparse attention mask over [window | compressed rows] in one pass
+    //
+    // raw:   [n_raw, n_rows] f16, the window mask of each row
+    // top_k: [n_top, n_rows] i32, the picked compressed rows of each row
+    // n_vis: [n_rows]        i32, the number of visible compressed rows of each row
+    // res:   [n_raw + n_comp, n_rows] f16
+    //
+    // res[c, i] = raw[c, i]                                      for c < n_raw
+    // res[n_raw + p, i] = 0 if p is a pick of row i and p < n_vis[i], else -inf
+    //
+    GGML_API struct ggml_tensor * ggml_dsv4_sparse_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * raw,
+            struct ggml_tensor  * top_k,
+            struct ggml_tensor  * n_vis,
+            int64_t               n_comp);
 
     // custom operators
 

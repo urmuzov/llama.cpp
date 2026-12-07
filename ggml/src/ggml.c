@@ -1108,6 +1108,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_POST",
     "TOP_K_MASK",
     "DSV4_VIS_MASK",
+    "DSV4_SPARSE_MASK",
 
     "UNARY",
 
@@ -1129,7 +1130,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1226,6 +1227,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_post(x, residual, post, comb)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
     "dsv4_vis_mask(n_vis)",
+    "dsv4_sparse_mask(raw, top_k, n_vis)",
 
     "unary(x)",
 
@@ -1247,7 +1249,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6905,6 +6907,30 @@ struct ggml_tensor * ggml_dsv4_vis_mask(
 
     result->op     = GGML_OP_DSV4_VIS_MASK;
     result->src[0] = n_vis;
+
+    return result;
+}
+
+// ggml_dsv4_sparse_mask
+
+struct ggml_tensor * ggml_dsv4_sparse_mask(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * raw,
+        struct ggml_tensor  * top_k,
+        struct ggml_tensor  * n_vis,
+        int64_t               n_comp) {
+    GGML_ASSERT(raw->type == GGML_TYPE_F16 && raw->nb[0] == ggml_type_size(raw->type));
+    GGML_ASSERT(top_k->type == GGML_TYPE_I32 && top_k->nb[0] == sizeof(int32_t));
+    GGML_ASSERT(n_vis->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_nrows(raw) == ggml_nrows(top_k) && ggml_nelements(n_vis) == ggml_nrows(raw));
+    GGML_ASSERT(raw->ne[2] == 1 && raw->ne[3] == 1 && top_k->ne[2] == 1 && top_k->ne[3] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, raw->ne[0] + n_comp, raw->ne[1]);
+
+    result->op     = GGML_OP_DSV4_SPARSE_MASK;
+    result->src[0] = raw;
+    result->src[1] = top_k;
+    result->src[2] = n_vis;
 
     return result;
 }
